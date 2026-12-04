@@ -26,6 +26,11 @@
         <meta-data
             android:name="com.google.android.geo.API_KEY"
             android:value="@string/google_maps_key" />
+        <!-- The map of old Google Play services (seen with 22.41) still loads Apache HTTP, which an app targeting API 28
+             or later doesn't get by default -->
+        <uses-library
+            android:name="org.apache.http.legacy"
+            android:required="false" />
         <meta-data
             android:name="firebase_analytics_collection_enabled"
             android:value="${firebaseCollectionEnabled}" />

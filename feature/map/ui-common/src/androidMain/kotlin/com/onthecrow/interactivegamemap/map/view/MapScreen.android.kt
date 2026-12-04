@@ -14,6 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -114,9 +115,13 @@ internal actual fun MapView(
     modifier: Modifier,
     onEvent: (MapEvent) -> Unit,
 ) {
-    // A map view takes its background once, so the other style of the map comes in a new one
-    key(isDarkMap) {
+    val crashGuard = koinInject<MapsSdkCrashGuard>()
+    val mapFailures by crashGuard.failures.collectAsState()
+    // A map view takes its background once, so the other style of the map comes in a new one; a map which failed in
+    // the race of the Maps SDK can't be trusted, it's built anew too
+    key(isDarkMap, mapFailures) {
         GoogleMapView(
+            crashGuard = crashGuard,
             map = map,
             isDarkMap = isDarkMap,
             locations = locations,
@@ -139,6 +144,7 @@ internal actual fun MapView(
 
 @Composable
 private fun GoogleMapView(
+    crashGuard: MapsSdkCrashGuard,
     map: GameMap?,
     isDarkMap: Boolean,
     locations: List<MapLocation>,
@@ -189,11 +195,10 @@ private fun GoogleMapView(
     val highlight = GameMapTheme.colors.accent
     val pinImages = rememberMarkerPinImages(locations, selectedId, highlight, tileColors)
     val pinIcons = remember { mutableMapOf<MarkerPinImage, BitmapDescriptor>() }
-    val markers = remember { mutableMapOf<String, Marker>() }
-    val markerImages = remember { mutableMapOf<String, ImageBitmap?>() }
+    val markers = remember { mutableMapOf<Int, LocationMarker>() }
     val clusterImages = rememberClusterImages(clusters, tileColors)
     val clusterIcons = remember { mutableMapOf<ImageBitmap, BitmapDescriptor>() }
-    val clusterMarkers = remember { mutableMapOf<Int, Marker>() }
+    val clusterMarkers = remember { mutableMapOf<Int, ClusterMarker>() }
     var isCameraMoving by remember { mutableStateOf(false) }
     // The view starts somewhere else, that camera isn't the user's one
     var isCameraPlaced by remember { mutableStateOf(false) }
@@ -244,94 +249,120 @@ private fun GoogleMapView(
         mapAnalytics.trackFirstTile(load)
     }
 
-    LaunchedEffect(googleMap, locations, pinImages, selectedId, highlight, tileColors) {
+    // The Maps SDK changes its markers from its own threads too, without a lock, and crashes when they collide
+    // (issuetracker.google.com/issues/404285940): the fewer calls to the markers, the fewer the chances. A marker is
+    // added whole once its image is loaded, and then only told what changes. When they collide anyway, the guard keeps
+    // the app and a new map is built.
+    LaunchedEffect(googleMap, locations, pinImages, selectedId, highlight, tileColors, foundLocationIds, areMarkersHidden) {
         val googleMap = googleMap ?: return@LaunchedEffect
-        val actualIds = locations.map { it.id.toString() }.toSet()
+        val actualIds = locations.mapTo(HashSet()) { it.id }
 
-        markers.entries.removeAll { entry ->
-            val shouldRemove = entry.key !in actualIds
-            if (shouldRemove) {
-                entry.value.remove()
-                markerImages.remove(entry.key)
+        crashGuard.guard {
+            markers.entries.removeAll { entry ->
+                val shouldRemove = entry.key !in actualIds
+                if (shouldRemove) {
+                    entry.value.marker.remove()
+                }
+                shouldRemove
             }
-            shouldRemove
-        }
 
-        locations.forEach { location ->
-            val id = location.id.toString()
-            val marker = markers.getOrPut(id) {
-                // A marker stays hidden until the load of its image is finished
-                googleMap.addMarker(
-                    MarkerOptions()
-                        .position(LatLng(location.lat, location.lng))
-                        .visible(false)
-                )!!.apply {
-                    tag = location
+            for (location in locations) {
+                val pinImage = location.pinImage(selectedId, highlight, tileColors)
+                // Until the load of its image is finished, a marker keeps the image it has and a new one isn't added
+                val isImageLoaded = pinImage == null || pinImage in pinImages
+                val image = pinImage?.let { pinImages[it] }
+                // The default pin is displayed when there is no image
+                val icon = image?.let {
+                    pinIcons.getOrPut(pinImage) { BitmapDescriptorFactory.fromBitmap(it.asAndroidBitmap()) }
+                }
+                // At its point by default, a disc lies on the location by its middle
+                val anchorY = pinImage?.anchorY?.takeIf { image != null } ?: 1f
+                val alpha = markerAlpha(
+                    location = location,
+                    isFound = location.id in foundLocationIds,
+                    areMarkersHidden = areMarkersHidden,
+                    selectedId = selectedId,
+                )
+                val zIndex = if (location.id == selectedId) Z_INDEX_SELECTED_MARKER.toFloat() else 0f
+
+                val shown = markers[location.id]
+                if (shown == null) {
+                    if (!isImageLoaded) continue
+                    val marker = googleMap.addMarker(
+                        MarkerOptions()
+                            .position(LatLng(location.lat, location.lng))
+                            .icon(icon)
+                            .anchor(0.5f, anchorY)
+                            .alpha(alpha)
+                            .zIndex(zIndex)
+                    ) ?: continue
+                    marker.tag = location
+                    markers[location.id] = LocationMarker(marker, image, alpha, zIndex)
+                    continue
+                }
+                if (isImageLoaded && shown.image !== image) {
+                    shown.marker.setIcon(icon)
+                    shown.marker.setAnchor(0.5f, anchorY)
+                    shown.image = image
+                }
+                if (shown.alpha != alpha) {
+                    shown.marker.alpha = alpha
+                    shown.alpha = alpha
+                }
+                if (shown.zIndex != zIndex) {
+                    shown.marker.zIndex = zIndex
+                    shown.zIndex = zIndex
                 }
             }
-            val pinImage = location.pinImage(selectedId, highlight, tileColors)
-            if (pinImage != null && pinImage !in pinImages) return@forEach
-
-            val image = pinImage?.let { pinImages[it] }
-            if (id !in markerImages || markerImages[id] !== image) {
-                // The default pin is displayed when there is no image
-                marker.setIcon(
-                    image?.let {
-                        pinIcons.getOrPut(pinImage) { BitmapDescriptorFactory.fromBitmap(it.asAndroidBitmap()) }
-                    }
-                )
-                // At its point by default, a disc lies on the location by its middle
-                marker.setAnchor(0.5f, pinImage?.anchorY?.takeIf { image != null } ?: 1f)
-                marker.isVisible = true
-                markerImages[id] = image
-            }
         }
     }
 
-    LaunchedEffect(googleMap, locations, foundLocationIds, areMarkersHidden, selectedId) {
-        locations.forEach { location ->
-            val marker = markers[location.id.toString()] ?: return@forEach
-            marker.alpha = markerAlpha(
-                location = location,
-                isFound = location.id in foundLocationIds,
-                areMarkersHidden = areMarkersHidden,
-                selectedId = selectedId,
-            )
-            marker.zIndex = if (location.id == selectedId) Z_INDEX_SELECTED_MARKER.toFloat() else 0f
-        }
-    }
-
-    LaunchedEffect(googleMap, clusters, clusterImages) {
+    LaunchedEffect(googleMap, clusters, clusterImages, areMarkersHidden) {
         val googleMap = googleMap ?: return@LaunchedEffect
-        val actualIds = clusters.map { it.id }.toSet()
+        val actualIds = clusters.mapTo(HashSet()) { it.id }
 
-        clusterMarkers.entries.removeAll { entry ->
-            val shouldRemove = entry.key !in actualIds
-            if (shouldRemove) {
-                entry.value.remove()
+        crashGuard.guard {
+            clusterMarkers.entries.removeAll { entry ->
+                val shouldRemove = entry.key !in actualIds
+                if (shouldRemove) {
+                    entry.value.marker.remove()
+                }
+                shouldRemove
             }
-            shouldRemove
-        }
 
-        clusters.forEach { cluster ->
-            val image = clusterImages[cluster.label] ?: return@forEach
-            val icon = clusterIcons.getOrPut(image) { BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()) }
-            val marker = clusterMarkers.getOrPut(cluster.id) {
-                googleMap.addMarker(
-                    MarkerOptions()
-                        .position(LatLng(cluster.lat, cluster.lng))
-                        .anchor(0.5f, 0.5f)
-                        .zIndex(Z_INDEX_CLUSTER.toFloat())
-                        .icon(icon)
-                )!!
+            val alpha = if (areMarkersHidden) HIDDEN_MARKER_ALPHA else 1f
+            for (cluster in clusters) {
+                val image = clusterImages[cluster.label] ?: continue
+                val icon = clusterIcons.getOrPut(image) { BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()) }
+
+                val shown = clusterMarkers[cluster.id]
+                if (shown == null) {
+                    val marker = googleMap.addMarker(
+                        MarkerOptions()
+                            .position(LatLng(cluster.lat, cluster.lng))
+                            .anchor(0.5f, 0.5f)
+                            .zIndex(Z_INDEX_CLUSTER.toFloat())
+                            .icon(icon)
+                            .alpha(alpha)
+                    ) ?: continue
+                    marker.tag = cluster
+                    clusterMarkers[cluster.id] = ClusterMarker(marker, icon, cluster, alpha)
+                    continue
+                }
+                if (shown.icon !== icon) {
+                    shown.marker.setIcon(icon)
+                    shown.icon = icon
+                }
+                if (shown.cluster != cluster) {
+                    shown.marker.tag = cluster
+                    shown.cluster = cluster
+                }
+                if (shown.alpha != alpha) {
+                    shown.marker.alpha = alpha
+                    shown.alpha = alpha
+                }
             }
-            marker.setIcon(icon)
-            marker.tag = cluster
         }
-    }
-
-    LaunchedEffect(googleMap, clusters, areMarkersHidden) {
-        clusterMarkers.values.forEach { it.alpha = if (areMarkersHidden) HIDDEN_MARKER_ALPHA else 1f }
     }
 
     val currentMap by rememberUpdatedState(map)
@@ -485,23 +516,25 @@ private fun GoogleMapView(
     val routeStops = remember { mutableListOf<Marker>() }
 
     LaunchedEffect(googleMap, route, routeStopImages) {
-        routeStops.forEach { it.remove() }
-        routeStops.clear()
+        crashGuard.guard {
+            routeStops.forEach { it.remove() }
+            routeStops.clear()
 
-        val googleMap = googleMap ?: return@LaunchedEffect
+            val googleMap = googleMap ?: return@LaunchedEffect
 
-        route?.fastTravels.orEmpty().forEach { stop ->
-            val image = routeStopImages[stop.number] ?: return@forEach
-            googleMap.addMarker(
-                MarkerOptions()
-                    .position(LatLng(stop.point.lat, stop.point.lng))
-                    .anchor(0.5f, 0.5f)
-                    .zIndex(Z_INDEX_ROUTE_STOP.toFloat())
-                    .icon(BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()))
-            )?.let {
-                // A tap on it shows its bubble, see the click listener
-                it.tag = stop
-                routeStops += it
+            route?.fastTravels.orEmpty().forEach { stop ->
+                val image = routeStopImages[stop.number] ?: return@forEach
+                googleMap.addMarker(
+                    MarkerOptions()
+                        .position(LatLng(stop.point.lat, stop.point.lng))
+                        .anchor(0.5f, 0.5f)
+                        .zIndex(Z_INDEX_ROUTE_STOP.toFloat())
+                        .icon(BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()))
+                )?.let {
+                    // A tap on it shows its bubble, see the click listener
+                    it.tag = stop
+                    routeStops += it
+                }
             }
         }
     }
@@ -511,21 +544,23 @@ private fun GoogleMapView(
     var bubble by remember { mutableStateOf<Marker?>(null) }
 
     LaunchedEffect(googleMap, bubbleStop, bubbleImage) {
-        bubble?.remove()
-        bubble = null
+        crashGuard.guard {
+            bubble?.remove()
+            bubble = null
 
-        val googleMap = googleMap ?: return@LaunchedEffect
-        val stop = bubbleStop ?: return@LaunchedEffect
-        val image = bubbleImage ?: return@LaunchedEffect
-        // Its bottom is the tip of the pointer, a bit above the middle of the point
-        val lift = with(density) { RouteStopBubbleLift.toPx() } / image.height
-        bubble = googleMap.addMarker(
-            MarkerOptions()
-                .position(LatLng(stop.point.lat, stop.point.lng))
-                .anchor(0.5f, 1f + lift)
-                .zIndex(Z_INDEX_ROUTE_BUBBLE.toFloat())
-                .icon(BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()))
-        )
+            val googleMap = googleMap ?: return@LaunchedEffect
+            val stop = bubbleStop ?: return@LaunchedEffect
+            val image = bubbleImage ?: return@LaunchedEffect
+            // Its bottom is the tip of the pointer, a bit above the middle of the point
+            val lift = with(density) { RouteStopBubbleLift.toPx() } / image.height
+            bubble = googleMap.addMarker(
+                MarkerOptions()
+                    .position(LatLng(stop.point.lat, stop.point.lng))
+                    .anchor(0.5f, 1f + lift)
+                    .zIndex(Z_INDEX_ROUTE_BUBBLE.toFloat())
+                    .icon(BitmapDescriptorFactory.fromBitmap(image.asAndroidBitmap()))
+            )
+        }
     }
 
     LaunchedEffect(googleMap, selectedLocation) {
@@ -625,21 +660,24 @@ private fun GoogleMapView(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    // The view is left for good, as when the other style of the map takes a new one: it stops and lets go of the map
+    // The view is left for good, as when the other style of the map takes a new one: it stops and lets go of the map.
+    // A map which failed in the race may fail again on the way out, it's let go of anyway.
     DisposableEffect(mapView) {
         onDispose {
-            when (mapViewLifecycle.lastEvent) {
-                Lifecycle.Event.ON_RESUME -> {
-                    mapView.onPause()
-                    mapView.onStop()
-                    mapView.onDestroy()
+            crashGuard.guard(rebuild = false) {
+                when (mapViewLifecycle.lastEvent) {
+                    Lifecycle.Event.ON_RESUME -> {
+                        mapView.onPause()
+                        mapView.onStop()
+                        mapView.onDestroy()
+                    }
+                    Lifecycle.Event.ON_START, Lifecycle.Event.ON_PAUSE -> {
+                        mapView.onStop()
+                        mapView.onDestroy()
+                    }
+                    Lifecycle.Event.ON_DESTROY -> Unit
+                    else -> mapView.onDestroy()
                 }
-                Lifecycle.Event.ON_START, Lifecycle.Event.ON_PAUSE -> {
-                    mapView.onStop()
-                    mapView.onDestroy()
-                }
-                Lifecycle.Event.ON_DESTROY -> Unit
-                else -> mapView.onDestroy()
             }
         }
     }
@@ -647,6 +685,12 @@ private fun GoogleMapView(
 
 /** The last event of the lifecycle a map view got, so it can be taken down when it's left. */
 private class MapViewLifecycle(var lastEvent: Lifecycle.Event? = null)
+
+/** A location's marker and what it was last given, so the map is only told what changes. */
+private class LocationMarker(val marker: Marker, var image: ImageBitmap?, var alpha: Float, var zIndex: Float)
+
+/** A cluster's marker and what it was last given, so the map is only told what changes. */
+private class ClusterMarker(val marker: Marker, var icon: BitmapDescriptor, var cluster: MarkerCluster, var alpha: Float)
 
 /** The lines of the route on the map, by the indices of its paths, and their widths. */
 private class RouteLines {
